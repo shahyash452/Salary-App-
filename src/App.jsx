@@ -11,6 +11,8 @@ const DEFAULT_EMPLOYEES = [
 const STANDARD_ENTRY = "09:50";
 const STANDARD_EXIT = "20:00";
 const HALF_DAY_THRESHOLD = "13:30";
+const LATE_LIMIT = 6; // every 6 late entries
+const LATE_PENALTY_UNITS = 0.5; // deduct half-day
 
 const STORAGE_KEYS = {
   store: "salary_app_store_v1",
@@ -53,8 +55,7 @@ function makeDefaultDay() {
   };
 }
 
-function dayUnit(record, isSunday = false) {
-  if (isSunday) return 0;
+function dayUnit(record) {
   if (record.status === "holiday") return 1;
   if (!record.isEntryDone) return 0;
   if (!record.entry || !record.exit) return 0;
@@ -70,6 +71,11 @@ function getMonthRange(monthValue) {
     from: `${y}-${mm}-01`,
     to: `${y}-${mm}-${String(last).padStart(2, "0")}`
   };
+}
+
+function getMonthStart(monthValue) {
+  const [y, m] = monthValue.split("-").map(Number);
+  return `${y}-${String(m).padStart(2, "0")}-01`;
 }
 
 function getMonthMeta(monthValue) {
@@ -240,6 +246,35 @@ const UI = {
   payable: {
     border: "1px solid #86efac",
     background: "#f0fdf4"
+  },
+  empTableWrap: { marginTop: 12, overflowX: "auto" },
+  empTable: { minWidth: 1300, display: "grid", gap: 8 },
+  empHead: {
+    display: "grid",
+    gridTemplateColumns: "220px 130px 100px 140px 120px 220px 120px 140px 120px",
+    gap: 8,
+    fontWeight: 700,
+    color: "#334155",
+    padding: "6px 4px"
+  },
+  empRow: {
+    display: "grid",
+    gridTemplateColumns: "220px 130px 100px 140px 120px 220px 120px 140px 120px",
+    gap: 8,
+    alignItems: "center",
+    border: "1px solid #e2e8f0",
+    borderRadius: 10,
+    padding: 8,
+    background: "#fff"
+  },
+  miniBtn: {
+    height: 34,
+    padding: "0 10px",
+    borderRadius: 8,
+    border: "1px solid #cbd5e1",
+    background: "#fff",
+    fontWeight: 600,
+    cursor: "pointer"
   }
 };
 
@@ -258,6 +293,7 @@ export default function App() {
   const [loadingMonth, setLoadingMonth] = useState(false);
   const [savingMonth, setSavingMonth] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [successMsg, setSuccessMsg] = useState("");
 
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [savingUser, setSavingUser] = useState(false);
@@ -269,6 +305,13 @@ export default function App() {
     window.location.hash === "#/employees" ? "employees" : "attendance"
   );
   const [employeeDrafts, setEmployeeDrafts] = useState({}); // { [id]: { name, monthlySalary } }
+  const [borrowDrafts, setBorrowDrafts] = useState({}); // { [id]: { date, amount, note } }
+  const [borrowTotals, setBorrowTotals] = useState({}); // { [id]: number }
+  const [borrowHistory, setBorrowHistory] = useState({}); // { [id]: [{ id, borrow_date, amount, note }] }
+  const [payrollDrafts, setPayrollDrafts] = useState({}); // { [id]: { netPayable, note } }
+  const [savingBorrowId, setSavingBorrowId] = useState("");
+  const [savingPayrollId, setSavingPayrollId] = useState("");
+  const [selectedEmployeeInfoId, setSelectedEmployeeInfoId] = useState("");
 
   const key = `${employeeId || "none"}__${month}`;
   const days = getDaysInMonth(month);
@@ -350,6 +393,7 @@ export default function App() {
 
     setSavingUser(true);
     setErrorMsg("");
+    setSuccessMsg("");
     try {
       const newId = `u_${Date.now()}`;
       const { error } = await supabase.from("employees").insert({
@@ -362,18 +406,12 @@ export default function App() {
       setUserName("");
       setUserSalary("");
       await loadUsersFromDb();
+      setSuccessMsg("Employee added.");
     } catch (e) {
       setErrorMsg(e.message || "Failed to save user.");
     } finally {
       setSavingUser(false);
     }
-  };
-
-  const setEmployeeDraftField = (id, field, value) => {
-    setEmployeeDrafts((prev) => ({
-      ...prev,
-      [id]: { ...(prev[id] || {}), [field]: value }
-    }));
   };
 
   const saveEmployeeInline = async (id) => {
@@ -386,6 +424,7 @@ export default function App() {
 
     setSavingUser(true);
     setErrorMsg("");
+    setSuccessMsg("");
     try {
       const { error } = await supabase
         .from("employees")
@@ -394,10 +433,98 @@ export default function App() {
 
       if (error) throw error;
       await loadUsersFromDb();
+      setSuccessMsg("Employee profile updated.");
     } catch (e) {
       setErrorMsg(e.message || "Failed to update employee.");
     } finally {
       setSavingUser(false);
+    }
+  };
+
+  // Missing handlers required by Employees page:
+  const setBorrowDraftField = (id, field, value) => {
+    setBorrowDrafts((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] || {}), [field]: value }
+    }));
+  };
+
+  const addBorrowForEmployee = async (id) => {
+    if (!session || !supabase) return;
+    const draft = borrowDrafts[id] || {};
+    const amount = Number(draft.amount);
+
+    if (!draft.date) return setErrorMsg("Borrow date is required.");
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return setErrorMsg("Borrow amount must be greater than 0.");
+    }
+
+    setSavingBorrowId(id);
+    setErrorMsg("");
+    setSuccessMsg("");
+    try {
+      const { error } = await supabase.from("employee_borrows").insert({
+        employee_id: id,
+        borrow_date: draft.date,
+        amount,
+        note: draft.note || ""
+      });
+      if (error) throw error;
+
+      setBorrowDrafts((prev) => ({
+        ...prev,
+        [id]: { ...(prev[id] || {}), amount: "", note: "" }
+      }));
+      await loadEmployeeFinanceForMonth();
+      setSuccessMsg("Borrow entry added.");
+    } catch (e) {
+      setErrorMsg(e.message || "Failed to add borrow entry.");
+    } finally {
+      setSavingBorrowId("");
+    }
+  };
+
+  const setPayrollDraftField = (id, field, value) => {
+    setPayrollDrafts((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] || {}), [field]: value }
+    }));
+  };
+
+  const savePayrollForEmployee = async (id) => {
+    if (!session || !supabase) return;
+    const draft = payrollDrafts[id] || {};
+    const net = Number(draft.netPayable);
+    const emp = employees.find((e) => e.id === id);
+
+    if (!emp) return setErrorMsg("Employee not found.");
+    if (!Number.isFinite(net) || net < 0) return setErrorMsg("Net payable must be 0 or more.");
+
+    setSavingPayrollId(id);
+    setErrorMsg("");
+    setSuccessMsg("");
+    try {
+      const gross = Number(emp.monthlySalary || 0);
+      const borrowTotal = Number(borrowTotals[id] || 0);
+
+      const { error } = await supabase.from("payroll_monthly").upsert(
+        {
+          employee_id: id,
+          month_start: getMonthStart(month),
+          gross_payable: gross,
+          borrow_total: borrowTotal,
+          net_payable: net,
+          note: draft.note || ""
+        },
+        { onConflict: "employee_id,month_start" }
+      );
+      if (error) throw error;
+
+      setSuccessMsg("Monthly payroll saved.");
+    } catch (e) {
+      setErrorMsg(e.message || "Failed to save payroll.");
+    } finally {
+      setSavingPayrollId("");
     }
   };
 
@@ -414,10 +541,92 @@ export default function App() {
     return () => listener.subscription.unsubscribe();
   }, []);
 
+  const loadEmployeeFinanceForMonth = async () => {
+    if (!session || !supabase || !employees.length) return;
+    setErrorMsg("");
+    try {
+      const { from, to } = getMonthRange(month);
+
+      const [{ data: borrows, error: borrowErr }, { data: payrollRows, error: payrollErr }] =
+        await Promise.all([
+          supabase
+            .from("employee_borrows")
+            .select("id,employee_id,borrow_date,amount,note")
+            .gte("borrow_date", from)
+            .lte("borrow_date", to)
+            .order("borrow_date", { ascending: false }),
+          supabase
+            .from("payroll_monthly")
+            .select("employee_id,net_payable,note")
+            .eq("month_start", getMonthStart(month))
+        ]);
+
+      if (borrowErr) throw borrowErr;
+      if (payrollErr) throw payrollErr;
+
+      const totals = {};
+      const history = {};
+      employees.forEach((e) => {
+        totals[e.id] = 0;
+        history[e.id] = [];
+      });
+
+      (borrows || []).forEach((b) => {
+        totals[b.employee_id] = (totals[b.employee_id] || 0) + Number(b.amount || 0);
+        history[b.employee_id] = [
+          ...(history[b.employee_id] || []),
+          {
+            id: b.id,
+            borrow_date: b.borrow_date,
+            amount: Number(b.amount || 0),
+            note: b.note || ""
+          }
+        ];
+      });
+
+      setBorrowTotals(totals);
+      setBorrowHistory(history);
+
+      const payrollMap = new Map((payrollRows || []).map((p) => [p.employee_id, p]));
+      setPayrollDrafts(
+        Object.fromEntries(
+          employees.map((e) => {
+            const saved = payrollMap.get(e.id);
+            const fallbackNet = Math.max(0, Number(e.monthlySalary) - Number(totals[e.id] || 0));
+            return [
+              e.id,
+              {
+                netPayable: String(saved?.net_payable ?? fallbackNet),
+                note: saved?.note ?? ""
+              }
+            ];
+          })
+        )
+      );
+
+      setBorrowDrafts((prev) => ({
+        ...Object.fromEntries(
+          employees.map((e) => [
+            e.id,
+            prev[e.id] || { date: from, amount: "", note: "" }
+          ])
+        ),
+        ...prev
+      }));
+    } catch (e) {
+      setErrorMsg(e.message || "Failed to load borrow/payroll info.");
+    }
+  };
+
   useEffect(() => {
     if (session) loadUsersFromDb();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
+
+  useEffect(() => {
+    if (session && employees.length) loadEmployeeFinanceForMonth();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, month, employees.length]);
 
   const loadMonthFromDb = async () => {
     if (!session || !supabase || !employeeId) return;
@@ -501,7 +710,7 @@ export default function App() {
   };
 
   const monthMeta = useMemo(() => getMonthMeta(month), [month]);
-  const workingDays = useMemo(() => monthMeta.filter((d) => !d.isSunday).length, [monthMeta]);
+  const workingDays = useMemo(() => monthMeta.length, [monthMeta]); // Sundays included
 
   const metrics = useMemo(() => {
     let fullDays = 0;
@@ -511,13 +720,11 @@ export default function App() {
     let sundays = 0;
     let entryDone = 0;
     let pendingEntry = 0;
+    let lateCount = 0;
 
     rows.forEach((r, i) => {
       const isSunday = monthMeta[i]?.isSunday;
-      if (isSunday) {
-        sundays += 1;
-        return;
-      }
+      if (isSunday) sundays += 1; // informational only (not excluded)
 
       if (r.isEntryDone) entryDone += 1;
       else pendingEntry += 1;
@@ -527,13 +734,20 @@ export default function App() {
         return;
       }
 
-      const unit = dayUnit(r, false);
+      if (r.isEntryDone && r.entry && r.entry > STANDARD_ENTRY) {
+        lateCount += 1;
+      }
+
+      const unit = dayUnit(r);
       if (unit === 1) fullDays += 1;
       else if (unit === 0.5) halfDays += 1;
       else absent += 1;
     });
 
-    const paidUnits = fullDays + halfDays * 0.5 + holidays;
+    const basePaidUnits = fullDays + halfDays * 0.5 + holidays;
+    const latePenaltyUnits = Math.floor(lateCount / LATE_LIMIT) * LATE_PENALTY_UNITS;
+    const paidUnits = Math.max(0, basePaidUnits - latePenaltyUnits);
+
     const monthlySalary = employee?.monthlySalary ?? 0;
     const perDay = workingDays > 0 ? monthlySalary / workingDays : 0;
     const payable = paidUnits * perDay;
@@ -548,7 +762,10 @@ export default function App() {
       perDay,
       payable,
       entryDone,
-      pendingEntry
+      pendingEntry,
+      lateCount,
+      latePenaltyUnits,
+      basePaidUnits
     };
   }, [rows, employee, monthMeta, workingDays]);
 
@@ -583,6 +800,16 @@ export default function App() {
     if (window.location.hash !== hash) window.location.hash = hash;
     setPage(nextPage);
   };
+
+  useEffect(() => {
+    if (!employees.length) {
+      setSelectedEmployeeInfoId("");
+      return;
+    }
+    if (!selectedEmployeeInfoId || !employees.some((e) => e.id === selectedEmployeeInfoId)) {
+      setSelectedEmployeeInfoId(employees[0].id);
+    }
+  }, [employees, selectedEmployeeInfoId]);
 
   if (!hasSupabaseConfig) {
     return (
@@ -673,11 +900,17 @@ export default function App() {
         </div>
 
         {!!errorMsg && <p style={UI.error}>{errorMsg}</p>}
+        {!!successMsg && (
+          <p style={{ ...UI.rule, borderColor: "#86efac", background: "#f0fdf4", color: "#166534" }}>
+            {successMsg}
+          </p>
+        )}
 
         {page === "employees" ? (
           <div style={UI.card}>
             <h2 style={UI.sectionTitle}>Employees</h2>
-            <div style={{ ...UI.controlsWrap, marginBottom: 10 }}>
+
+            <div style={{ ...UI.controlsWrap, marginBottom: 12 }}>
               <input
                 type="text"
                 placeholder="Employee name"
@@ -692,68 +925,168 @@ export default function App() {
                 onChange={(e) => setUserSalary(e.target.value)}
               />
               <button style={UI.btnPrimary} onClick={saveUserToDb} disabled={savingUser}>
-                {savingUser ? "Saving..." : editUserId ? "Update Employee" : "Add Employee"}
+                {savingUser ? "Saving..." : "Add Employee"}
               </button>
-              {editUserId ? (
-                <button
-                  style={UI.btn}
-                  onClick={() => {
-                    setEditUserId("");
-                    setUserName("");
-                    setUserSalary("");
-                  }}
-                >
-                  Cancel Edit
-                </button>
-              ) : null}
               <button style={UI.btn} onClick={loadUsersFromDb} disabled={loadingUsers}>
                 {loadingUsers ? "Loading..." : "Reload Employees"}
               </button>
             </div>
 
-            <div style={{ display: "grid", gap: 10 }}>
-              {employees.map((u) => {
-                const draft = employeeDrafts[u.id] || {
-                  name: u.name,
-                  monthlySalary: String(u.monthlySalary)
-                };
-                return (
-                  <div
-                    key={u.id}
-                    style={{
-                      border: "1px solid #e2e8f0",
-                      borderRadius: 10,
-                      padding: 10,
-                      display: "grid",
-                      gridTemplateColumns: "1fr 180px 120px",
-                      gap: 8,
-                      alignItems: "center"
-                    }}
-                  >
+            <div style={{ ...UI.controlsWrap, marginBottom: 12 }}>
+              <label>
+                Select Employee
+                <select
+                  value={selectedEmployeeInfoId}
+                  onChange={(e) => setSelectedEmployeeInfoId(e.target.value)}
+                  disabled={!employees.length}
+                >
+                  {employees.map((e) => (
+                    <option key={e.id} value={e.id}>
+                      {e.name} (₹{e.monthlySalary})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {selectedEmployeeInfoId ? (
+              <>
+                <div style={{ ...UI.card, marginBottom: 10 }}>
+                  <h3 style={{ marginTop: 0 }}>Profile</h3>
+                  <div style={{ ...UI.controlsWrap }}>
                     <input
                       type="text"
-                      value={draft.name}
-                      onChange={(e) => setEmployeeDraftField(u.id, "name", e.target.value)}
+                      value={(employeeDrafts[selectedEmployeeInfoId] || {}).name || ""}
+                      onChange={(e) =>
+                        setEmployeeDraftField(selectedEmployeeInfoId, "name", e.target.value)
+                      }
+                      placeholder="Employee name"
                     />
                     <input
                       type="number"
                       min="0"
-                      value={draft.monthlySalary}
+                      value={(employeeDrafts[selectedEmployeeInfoId] || {}).monthlySalary || ""}
                       onChange={(e) =>
-                        setEmployeeDraftField(u.id, "monthlySalary", e.target.value)
+                        setEmployeeDraftField(
+                          selectedEmployeeInfoId,
+                          "monthlySalary",
+                          e.target.value
+                        )
+                      }
+                      placeholder="Monthly salary"
+                    />
+                    <button
+                      style={UI.btnPrimary}
+                      onClick={() => saveEmployeeInline(selectedEmployeeInfoId)}
+                      disabled={savingUser}
+                    >
+                      {savingUser ? "Saving..." : "Save Profile"}
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ ...UI.card, marginBottom: 10 }}>
+                  <h3 style={{ marginTop: 0 }}>Borrow / Advance ({month})</h3>
+                  <div style={{ ...UI.controlsWrap }}>
+                    <input
+                      type="date"
+                      value={(borrowDrafts[selectedEmployeeInfoId] || {}).date || ""}
+                      onChange={(e) =>
+                        setBorrowDraftField(selectedEmployeeInfoId, "date", e.target.value)
+                      }
+                    />
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder="Amount"
+                      value={(borrowDrafts[selectedEmployeeInfoId] || {}).amount || ""}
+                      onChange={(e) =>
+                        setBorrowDraftField(selectedEmployeeInfoId, "amount", e.target.value)
+                      }
+                    />
+                    <input
+                      type="text"
+                      placeholder="Note"
+                      value={(borrowDrafts[selectedEmployeeInfoId] || {}).note || ""}
+                      onChange={(e) =>
+                        setBorrowDraftField(selectedEmployeeInfoId, "note", e.target.value)
+                      }
+                    />
+                    <button
+                      style={UI.btn}
+                      onClick={() => addBorrowForEmployee(selectedEmployeeInfoId)}
+                      disabled={savingBorrowId === selectedEmployeeInfoId}
+                    >
+                      {savingBorrowId === selectedEmployeeInfoId ? "Saving..." : "Add Borrow"}
+                    </button>
+                  </div>
+                  <p style={{ margin: "8px 0 10px", color: "#475569", fontSize: 13 }}>
+                    This month total borrow: ₹
+                    {Number(borrowTotals[selectedEmployeeInfoId] || 0).toFixed(2)}
+                  </p>
+
+                  <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 10 }}>
+                    <h4 style={{ margin: "0 0 8px" }}>Borrow Entries</h4>
+                    {(borrowHistory[selectedEmployeeInfoId] || []).length === 0 ? (
+                      <p style={{ margin: 0, color: "#64748b", fontSize: 13 }}>
+                        No borrow entries for this month.
+                      </p>
+                    ) : (
+                      <div style={{ display: "grid", gap: 6 }}>
+                        {(borrowHistory[selectedEmployeeInfoId] || []).map((row) => (
+                          <div
+                            key={row.id}
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "120px 120px 1fr",
+                              gap: 8,
+                              border: "1px solid #e2e8f0",
+                              borderRadius: 8,
+                              padding: "8px 10px",
+                              background: "#f8fafc"
+                            }}
+                          >
+                            <div>{row.borrow_date}</div>
+                            <div>₹{row.amount.toFixed(2)}</div>
+                            <div>{row.note || "-"}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div style={UI.card}>
+                  <h3 style={{ marginTop: 0 }}>Final Payroll ({month})</h3>
+                  <div style={{ ...UI.controlsWrap }}>
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder="Net payable"
+                      value={(payrollDrafts[selectedEmployeeInfoId] || {}).netPayable || ""}
+                      onChange={(e) =>
+                        setPayrollDraftField(selectedEmployeeInfoId, "netPayable", e.target.value)
+                      }
+                    />
+                    <input
+                      type="text"
+                      placeholder="Payroll note"
+                      value={(payrollDrafts[selectedEmployeeInfoId] || {}).note || ""}
+                      onChange={(e) =>
+                        setPayrollDraftField(selectedEmployeeInfoId, "note", e.target.value)
                       }
                     />
                     <button
                       style={UI.btnPrimary}
-                      onClick={() => saveEmployeeInline(u.id)}
-                      disabled={savingUser}
+                      onClick={() => savePayrollForEmployee(selectedEmployeeInfoId)}
+                      disabled={savingPayrollId === selectedEmployeeInfoId}
                     >
-                      Save
+                      {savingPayrollId === selectedEmployeeInfoId ? "Saving..." : "Save Payroll"}
                     </button>
                   </div>
-                );
-              })}
-            </div>
+                </div>
+              </>
+            ) : null}
           </div>
         ) : (
           <>
@@ -793,7 +1126,9 @@ export default function App() {
               <p style={UI.rule}>
                 Rules: Standard entry <b>{STANDARD_ENTRY}</b>, standard exit <b>{STANDARD_EXIT}</b>.
                 Half-day if entry is after <b>{HALF_DAY_THRESHOLD}</b> or exit is at/before{" "}
-                <b>{HALF_DAY_THRESHOLD}</b>. <b>Sundays are optional and not counted in salary.</b>
+                <b>{HALF_DAY_THRESHOLD}</b>. <b>Sundays are counted as working days.</b> Late rule:
+                if entry is after <b>{STANDARD_ENTRY}</b> (even 1 minute), late count increases; every{" "}
+                <b>{LATE_LIMIT}</b> lates deducts <b>{LATE_PENALTY_UNITS}</b> day.
               </p>
             </div>
 
@@ -859,8 +1194,19 @@ export default function App() {
                       </label>
 
                       <div style={{ fontSize: 13, marginBottom: 6 }}>
-                        Day Value: <b>{dayUnit(cell.row, cell.meta.isSunday)}</b>
-                        {cell.meta.isSunday ? " (Sunday not counted)" : ""}
+                        Day Value: <b>{dayUnit(cell.row)}</b>
+                      </div>
+
+                      <div style={{ fontSize: 12, color: "#475569", marginBottom: 6 }}>
+                        Late:{" "}
+                        <b>
+                          {cell.row.status !== "holiday" &&
+                          cell.row.isEntryDone &&
+                          cell.row.entry &&
+                          cell.row.entry > STANDARD_ENTRY
+                            ? "Yes"
+                            : "No"}
+                        </b>
                       </div>
 
                       <input
@@ -878,13 +1224,12 @@ export default function App() {
             <div style={{ ...UI.card, marginTop: 12 }}>
               <h2 style={UI.sectionTitle}>Monthly Summary</h2>
               <div style={UI.summaryGrid}>
-                <div style={UI.metric}><div style={UI.metricLabel}>Working days (Mon-Sat)</div><div style={UI.metricValue}>{workingDays}</div></div>
-                <div style={UI.metric}><div style={UI.metricLabel}>Sundays (excluded)</div><div style={UI.metricValue}>{metrics.sundays}</div></div>
-                <div style={UI.metric}><div style={UI.metricLabel}>Full days</div><div style={UI.metricValue}>{metrics.fullDays}</div></div>
-                <div style={UI.metric}><div style={UI.metricLabel}>Half days</div><div style={UI.metricValue}>{metrics.halfDays}</div></div>
-                <div style={UI.metric}><div style={UI.metricLabel}>Holidays</div><div style={UI.metricValue}>{metrics.holidays}</div></div>
-                <div style={UI.metric}><div style={UI.metricLabel}>Absent / No timing</div><div style={UI.metricValue}>{metrics.absent}</div></div>
-                <div style={UI.metric}><div style={UI.metricLabel}>Total paid units</div><div style={UI.metricValue}>{metrics.paidUnits.toFixed(2)}</div></div>
+                <div style={UI.metric}><div style={UI.metricLabel}>Working days (including Sunday)</div><div style={UI.metricValue}>{workingDays}</div></div>
+                <div style={UI.metric}><div style={UI.metricLabel}>Sundays (info)</div><div style={UI.metricValue}>{metrics.sundays}</div></div>
+                <div style={UI.metric}><div style={UI.metricLabel}>Base paid units</div><div style={UI.metricValue}>{metrics.basePaidUnits.toFixed(2)}</div></div>
+                <div style={UI.metric}><div style={UI.metricLabel}>Late count</div><div style={UI.metricValue}>{metrics.lateCount}</div></div>
+                <div style={UI.metric}><div style={UI.metricLabel}>Late penalty (units)</div><div style={UI.metricValue}>{metrics.latePenaltyUnits.toFixed(2)}</div></div>
+                <div style={UI.metric}><div style={UI.metricLabel}>Final paid units</div><div style={UI.metricValue}>{metrics.paidUnits.toFixed(2)}</div></div>
                 <div style={UI.metric}><div style={UI.metricLabel}>Per-day salary</div><div style={UI.metricValue}>₹{metrics.perDay.toFixed(2)}</div></div>
                 <div style={{ ...UI.metric, ...UI.payable }}>
                   <div style={UI.metricLabel}>Payable salary</div>
